@@ -143,7 +143,7 @@ class Module(NamedTuple):
         """Get the purl for this module."""
         purl = PackageURL(
             type="golang",
-            name=self.real_path,
+            name=self.name if self.main else self.real_path,
             version=self.version,
             qualifiers={"type": "module"} | _vcs_url_if_needed(self),
         )
@@ -205,7 +205,7 @@ class Package(NamedTuple):
         """Get the purl for this package."""
         purl = PackageURL(
             type="golang",
-            name=self.real_path,
+            name=self.name if self.module.main else self.real_path,
             version=self.module.version,
             qualifiers={"type": "package"} | _vcs_url_if_needed(self.module),
         )
@@ -364,6 +364,19 @@ def _create_modules_from_parsed_data(
     return [_create_module(module) for module in parsed_modules]
 
 
+def _canonicalize_local_modules(
+    modules: list[Module], main_modules: dict[tuple[str, str, RepoID | None], Module]
+) -> list[Module]:
+    """Reuse main-module names for local references to the same source and version."""
+    canonical_modules = []
+    for module in modules:
+        main_module = main_modules.get((module.real_path, module.version, module.repo_id))
+        if module.local_replace and main_module is not None:
+            module = module._replace(name=main_module.name, real_path=main_module.name)
+        canonical_modules.append(module)
+    return canonical_modules
+
+
 def _create_packages_from_parsed_data(
     modules: list[Module], parsed_packages: Iterable[ParsedPackage]
 ) -> list[Package | StandardPackage]:
@@ -461,6 +474,8 @@ def fetch_gomod_source(request: Request) -> RequestOutput:
 
     components: list[Component] = []
     annotations: list[Annotation] = []
+    main_modules: dict[tuple[str, str, RepoID | None], Module] = {}
+    resolved_projects: list[tuple[list[Module], list[ParsedPackage], bool]] = []
 
     repo_name = _get_repository_name(request.source_dir)
     try:
@@ -525,6 +540,9 @@ def fetch_gomod_source(request: Request) -> RequestOutput:
             main_module = _create_main_module_from_parsed_data(
                 main_module_dir, repo_name, resolve_result.parsed_main_module
             )
+            main_modules[(main_module.real_path, main_module.version, main_module.repo_id)] = (
+                main_module
+            )
 
             modules = [main_module]
             modules.extend(
@@ -538,13 +556,20 @@ def fetch_gomod_source(request: Request) -> RequestOutput:
                 )
             )
 
-            packages = _create_packages_from_parsed_data(modules, resolve_result.parsed_packages)
+            resolved_projects.append(
+                (modules, list(resolve_result.parsed_packages), bool(vendor_diffs))
+            )
+
+        # All main modules must be known so local-reference PURLs do not depend on request order.
+        for modules, parsed_packages, vendor_changed in resolved_projects:
+            modules = _canonicalize_local_modules(modules, main_modules)
+            packages = _create_packages_from_parsed_data(modules, parsed_packages)
 
             module_components = [module.to_component() for module in modules]
             package_components = [package.to_component() for package in packages]
             subpath_components = module_components + package_components
 
-            if vendor_diffs:
+            if vendor_changed:
                 _update_sbom_annotations(subpath_components, annotations)
 
             components.extend(subpath_components)

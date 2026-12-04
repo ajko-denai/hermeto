@@ -21,6 +21,7 @@ from hermeto.core.models.sbom import (
     PROXY_REF_TYPE,
     Component,
     ExternalReference,
+    Sbom,
 )
 from hermeto.core.package_managers.gomod.go import (
     Go,
@@ -36,6 +37,7 @@ from hermeto.core.package_managers.gomod.main import (
     ParsedOrigin,
     ParsedPackage,
     StandardPackage,
+    _canonicalize_local_modules,
     _create_main_module_from_parsed_data,
     _create_modules_from_parsed_data,
     _create_packages_from_parsed_data,
@@ -1075,3 +1077,128 @@ def test_disable_telemetry(
     else:
         assert mock_run_cmd.call_count == 2
         mock_run_cmd.assert_called_with(cmd, params)
+
+
+@pytest.fixture
+def main_module_with_fork_origin() -> Module:
+    """Main module where git origin differs from go.mod path (fork scenario)."""
+    return Module(
+        name="github.com/release-engineering/retrodep/v2",
+        version="v2.0.0",
+        original_name="github.com/release-engineering/retrodep/v2",
+        real_path="git.example.invalid/hermeto-tests/scenario",
+        main=True,
+        repo_id=RepoID("git.example.invalid/hermeto-tests/scenario", "abc123"),
+    )
+
+
+class TestPurlUsesModulePath:
+    """PURL name must come from go.mod, not git origin URL."""
+
+    def test_main_module_purl(self, main_module_with_fork_origin: Module) -> None:
+        purl = main_module_with_fork_origin.purl
+        name_part = purl.split("?")[0]
+        assert name_part == "pkg:golang/github.com/release-engineering/retrodep/v2@v2.0.0"
+        assert "type=module" in purl
+        assert "vcs_url=" in purl
+
+    def test_package_purl(self, main_module_with_fork_origin: Module) -> None:
+        package = Package(relative_path="cmd/retrodep", module=main_module_with_fork_origin)
+        purl = package.purl
+        name_part = purl.split("?")[0]
+        assert (
+            name_part == "pkg:golang/github.com/release-engineering/retrodep/v2/cmd/retrodep@v2.0.0"
+        )
+        assert "type=package" in purl
+
+    def test_local_replacement_unaffected(self) -> None:
+        """Regression: local replacement PURLs must still use real_path."""
+        local_module = Module(
+            name="github.com/some-org/replaced-dep",
+            version="v1.0.0",
+            original_name="github.com/some-org/replaced-dep",
+            real_path="git.example.invalid/hermeto-tests/scenario/vendor/replaced-dep",
+            local_replace=True,
+            repo_id=RepoID("git.example.invalid/hermeto-tests/scenario", "abc123"),
+        )
+        purl = local_module.purl
+        name_part = purl.split("?")[0]
+        assert (
+            name_part
+            == "pkg:golang/git.example.invalid/hermeto-tests/scenario/vendor/replaced-dep@v1.0.0"
+        )
+        assert "some-org" not in name_part
+
+
+@pytest.mark.parametrize("main_first", [True, False])
+def test_main_module_and_local_reference_share_purls(
+    main_module_with_fork_origin: Module, main_first: bool
+) -> None:
+    main_module = main_module_with_fork_origin
+    local_reference = main_module._replace(
+        name="example.com/local-alias/v2",
+        original_name="example.com/local-alias/v2",
+        main=False,
+        local_replace=True,
+    )
+    modules = [main_module, local_reference] if main_first else [local_reference, main_module]
+    main_modules = {(main_module.real_path, main_module.version, main_module.repo_id): main_module}
+
+    canonical_modules = _canonicalize_local_modules(modules, main_modules)
+    packages = _create_packages_from_parsed_data(
+        canonical_modules,
+        [
+            ParsedPackage(
+                import_path=f"{module.original_name}/utils",
+                module=ParsedModule(path=module.original_name),
+            )
+            for module in modules
+        ],
+    )
+    sbom = Sbom(
+        components=[module.to_component() for module in canonical_modules]
+        + [package.to_component() for package in packages]
+    )
+
+    assert len(sbom.components) == 2
+    assert {component.purl for component in sbom.components} == {
+        main_module.purl,
+        Package("utils", main_module).purl,
+    }
+
+
+@pytest.mark.parametrize(
+    "include_main_module, changes",
+    [
+        pytest.param(False, {}, id="dependency-only"),
+        pytest.param(True, {"real_path": "example.com/other-module"}, id="different-path"),
+        pytest.param(True, {"version": "v2.0.1"}, id="different-version"),
+        pytest.param(
+            True,
+            {"repo_id": RepoID("https://example.com/other.git", "abc123")},
+            id="different-origin",
+        ),
+        pytest.param(
+            True,
+            {"repo_id": RepoID("git.example.invalid/hermeto-tests/scenario", "def456")},
+            id="different-revision",
+        ),
+        pytest.param(True, {"repo_id": None}, id="missing-provenance"),
+        pytest.param(True, {"local_replace": False}, id="not-local"),
+    ],
+)
+def test_unrelated_module_keeps_its_purl(
+    main_module_with_fork_origin: Module, include_main_module: bool, changes: dict[str, Any]
+) -> None:
+    main_module = main_module_with_fork_origin
+    local_reference = main_module._replace(main=False, local_replace=True)._replace(**changes)
+    main_modules = (
+        {(main_module.real_path, main_module.version, main_module.repo_id): main_module}
+        if include_main_module
+        else {}
+    )
+
+    [result] = _canonicalize_local_modules([local_reference], main_modules)
+
+    assert result.purl == local_reference.purl
+    assert Package("utils", result).purl == Package("utils", local_reference).purl

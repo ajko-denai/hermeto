@@ -15,7 +15,7 @@ jobs:
         with:
           # TODO: app-id is deprecated, but actionlint does not support client-id yet
           # https://github.com/rhysd/actionlint/issues/669
-          app-id: ${{ vars.DEPENDABOT_ALERTS_APP_ID }}
+          app-id: ${{ vars.MY_APP_CLIENT_ID }}
           private-key: ${{ secrets.DEPENDABOT_ALERTS_APP_PRIVATE_KEY }}
           permission-vulnerability-alerts: write
 
